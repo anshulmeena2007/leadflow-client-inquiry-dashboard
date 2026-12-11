@@ -2,7 +2,7 @@ require('dotenv').config();
 
 const express = require('express');
 const cors = require('cors');
-const { initDatabase, getDbFilePath } = require('./database/db');
+const { initDatabase, getStorageMode, getDbLocation } = require('./database/db');
 const leadsRoutes = require('./routes/leadsRoutes');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 
@@ -64,6 +64,7 @@ app.get('/', (_req, res) => {
   res.status(200).json({
     service: 'LeadFlow CRM Backend API',
     status: 'running',
+    database: getStorageMode(),
     endpoints: {
       health: '/api/health',
       leads: '/api/leads',
@@ -77,7 +78,7 @@ app.get('/api/health', (_req, res) => {
     status: 'ok',
     timestamp: new Date().toISOString(),
     environment: process.env.NODE_ENV || 'development',
-    database: 'sqlite',
+    database: getStorageMode(),
   });
 });
 
@@ -91,7 +92,7 @@ async function startServer() {
     await initDatabase();
     app.listen(PORT, () => {
       console.log(`LeadFlow API server listening on port ${PORT}`);
-      console.log(`SQLite database initialized at ${getDbFilePath()}`);
+      console.log(`Database engine (${getStorageMode()}) connected: ${getDbLocation()}`);
     });
   } catch (err) {
     console.error('Failed to start LeadFlow API server:', err);

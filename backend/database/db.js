@@ -1,13 +1,16 @@
 const fs = require('fs');
 const path = require('path');
 const initSqlJs = require('sql.js');
+const { createClient } = require('@libsql/client/web');
 
 const DEFAULT_DB_PATH = path.join(__dirname, 'leads.db');
 const dbFilePath = process.env.DB_PATH
   ? path.resolve(process.cwd(), process.env.DB_PATH)
   : DEFAULT_DB_PATH;
 
-let db = null;
+let sqlJsDb = null;
+let tursoClient = null;
+let initialized = false;
 
 const SAMPLE_LEADS = [
   {
@@ -132,13 +135,37 @@ const SAMPLE_LEADS = [
   },
 ];
 
-function persistDatabase() {
-  if (!db) return;
+function isTursoEnabled() {
+  return Boolean(process.env.TURSO_DATABASE_URL && process.env.TURSO_DATABASE_URL.trim());
+}
+
+function getStorageMode() {
+  return isTursoEnabled() ? 'turso-libsql' : 'sqlite-local';
+}
+
+function getDbLocation() {
+  if (isTursoEnabled()) {
+    return process.env.TURSO_DATABASE_URL.trim();
+  }
+  return dbFilePath;
+}
+
+function normalizeRow(row) {
+  if (!row) return null;
+  const plain = {};
+  for (const [key, value] of Object.entries(row)) {
+    plain[key] = typeof value === 'bigint' ? Number(value) : value;
+  }
+  return plain;
+}
+
+function persistSqlJsDatabase() {
+  if (!sqlJsDb) return;
   const dir = path.dirname(dbFilePath);
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  const binaryArray = db.export();
+  const binaryArray = sqlJsDb.export();
   const tempPath = `${dbFilePath}.tmp`;
   fs.writeFileSync(tempPath, Buffer.from(binaryArray));
   fs.renameSync(tempPath, dbFilePath);
@@ -149,26 +176,61 @@ function isoDaysAgo(daysAgo) {
   return date.toISOString();
 }
 
-async function initDatabase() {
-  if (db) return db;
-
-  const SQL = await initSqlJs({
-    locateFile: (file) => require.resolve(`sql.js/dist/${file}`),
-  });
-
-  const dir = path.dirname(dbFilePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+async function queryAll(sql, params = []) {
+  if (tursoClient) {
+    const result = await tursoClient.execute({ sql, args: params });
+    return (result.rows || []).map(normalizeRow);
   }
-
-  if (fs.existsSync(dbFilePath)) {
-    const fileBuffer = fs.readFileSync(dbFilePath);
-    db = new SQL.Database(fileBuffer);
-  } else {
-    db = new SQL.Database();
+  if (!sqlJsDb) {
+    throw new Error('Database has not been initialized.');
   }
+  const stmt = sqlJsDb.prepare(sql);
+  stmt.bind(params);
+  const rows = [];
+  while (stmt.step()) {
+    rows.push(normalizeRow(stmt.getAsObject()));
+  }
+  stmt.free();
+  return rows;
+}
 
-  db.run(`
+async function queryOne(sql, params = []) {
+  const rows = await queryAll(sql, params);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+async function execute(sql, params = []) {
+  if (tursoClient) {
+    const result = await tursoClient.execute({ sql, args: params });
+    return {
+      changes: Number(result.rowsAffected ?? 0),
+      lastInsertRowid:
+        result.lastInsertRowid !== undefined && result.lastInsertRowid !== null
+          ? Number(result.lastInsertRowid)
+          : null,
+    };
+  }
+  if (!sqlJsDb) {
+    throw new Error('Database has not been initialized.');
+  }
+  const stmt = sqlJsDb.prepare(sql);
+  stmt.bind(params);
+  stmt.step();
+  stmt.free();
+
+  const changesResult = await queryOne(
+    'SELECT changes() AS changes, last_insert_rowid() AS lastId'
+  );
+  persistSqlJsDatabase();
+
+  return {
+    changes: changesResult ? Number(changesResult.changes) : 0,
+    lastInsertRowid: changesResult ? Number(changesResult.lastId) : null,
+  };
+}
+
+async function ensureSchemaAndSeed() {
+  const createLeadsSql = `
     CREATE TABLE IF NOT EXISTS leads (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       full_name TEXT NOT NULL,
@@ -181,90 +243,89 @@ async function initDatabase() {
       status TEXT NOT NULL DEFAULT 'New' CHECK (status IN ('New', 'Contacted', 'In Progress', 'Converted', 'Rejected')),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-  `);
+    )
+  `;
 
-  db.run(`
+  const createMetaSql = `
     CREATE TABLE IF NOT EXISTS app_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
-    );
-  `);
+    )
+  `;
 
-  const seededRow = queryOne("SELECT value FROM app_meta WHERE key = 'seeded'");
+  if (tursoClient) {
+    await tursoClient.execute(createLeadsSql);
+    await tursoClient.execute(createMetaSql);
+  } else {
+    sqlJsDb.run(createLeadsSql);
+    sqlJsDb.run(createMetaSql);
+  }
+
+  const seededRow = await queryOne(
+    "SELECT value FROM app_meta WHERE key = 'seeded'"
+  );
+
   if (!seededRow) {
-    const existingCountRow = queryOne('SELECT COUNT(*) AS count FROM leads');
-    if (!existingCountRow || existingCountRow.count === 0) {
-      const insertStmt = db.prepare(`
-        INSERT INTO leads (
-          full_name, email, phone, company, service, subject, message, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-
+    const existingCountRow = await queryOne('SELECT COUNT(*) AS count FROM leads');
+    if (!existingCountRow || Number(existingCountRow.count) === 0) {
       for (const lead of SAMPLE_LEADS) {
         const timestamp = isoDaysAgo(lead.daysAgo);
-        insertStmt.run([
-          lead.full_name,
-          lead.email,
-          lead.phone,
-          lead.company,
-          lead.service,
-          lead.subject,
-          lead.message,
-          lead.status,
-          timestamp,
-          timestamp,
-        ]);
+        await execute(
+          `INSERT INTO leads (
+            full_name, email, phone, company, service, subject, message, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            lead.full_name,
+            lead.email,
+            lead.phone,
+            lead.company,
+            lead.service,
+            lead.subject,
+            lead.message,
+            lead.status,
+            timestamp,
+            timestamp,
+          ]
+        );
       }
-      insertStmt.free();
     }
 
-    db.run("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('seeded', '1')");
+    await execute("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('seeded', '1')");
   }
 
-  persistDatabase();
-  return db;
-}
-
-function queryAll(sql, params = []) {
-  if (!db) {
-    throw new Error('Database has not been initialized.');
+  if (sqlJsDb) {
+    persistSqlJsDatabase();
   }
-  const stmt = db.prepare(sql);
-  stmt.bind(params);
-  const rows = [];
-  while (stmt.step()) {
-    rows.push(stmt.getAsObject());
+}
+
+async function initDatabase() {
+  if (initialized) return;
+
+  if (isTursoEnabled()) {
+    tursoClient = createClient({
+      url: process.env.TURSO_DATABASE_URL.trim(),
+      authToken: process.env.TURSO_AUTH_TOKEN?.trim() || undefined,
+    });
+  } else {
+    const SQL = await initSqlJs({
+      locateFile: (file) => require.resolve(`sql.js/dist/${file}`),
+    });
+
+    const dir = path.dirname(dbFilePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    if (fs.existsSync(dbFilePath)) {
+      const fileBuffer = fs.readFileSync(dbFilePath);
+      sqlJsDb = new SQL.Database(fileBuffer);
+    } else {
+      sqlJsDb = new SQL.Database();
+    }
   }
-  stmt.free();
-  return rows;
-}
 
-function queryOne(sql, params = []) {
-  const rows = queryAll(sql, params);
-  return rows.length > 0 ? rows[0] : null;
-}
-
-function execute(sql, params = []) {
-  if (!db) {
-    throw new Error('Database has not been initialized.');
-  }
-  const stmt = db.prepare(sql);
-  stmt.bind(params);
-  stmt.step();
-  stmt.free();
-
-  const changesResult = queryOne('SELECT changes() AS changes, last_insert_rowid() AS lastId');
-  persistDatabase();
-
-  return {
-    changes: changesResult ? changesResult.changes : 0,
-    lastInsertRowid: changesResult ? changesResult.lastId : null,
-  };
-}
-
-function getDbFilePath() {
-  return dbFilePath;
+  await ensureSchemaAndSeed();
+  initialized = true;
 }
 
 module.exports = {
@@ -272,5 +333,6 @@ module.exports = {
   queryAll,
   queryOne,
   execute,
-  getDbFilePath,
+  getStorageMode,
+  getDbLocation,
 };

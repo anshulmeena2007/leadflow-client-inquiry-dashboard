@@ -59,7 +59,7 @@ function getOrderByClause(sort) {
   }
 }
 
-function getAllLeads(req, res, next) {
+async function getAllLeads(req, res, next) {
   try {
     const { search = '', status = 'All', service = 'All', sort = 'newest' } = req.query;
     const { whereClause, params } = buildLeadFilters({ search, status, service });
@@ -69,21 +69,24 @@ function getAllLeads(req, res, next) {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
 
-    const totalRow = queryOne(`SELECT COUNT(*) AS total FROM leads ${whereClause}`, params);
-    const total = totalRow ? totalRow.total : 0;
+    const totalRow = await queryOne(
+      `SELECT COUNT(*) AS total FROM leads ${whereClause}`,
+      params
+    );
+    const total = Number(totalRow ? totalRow.total : 0);
 
     let leads;
     if (hasPagination) {
       const offset = (page - 1) * limit;
-      leads = queryAll(
+      leads = await queryAll(
         `SELECT * FROM leads ${whereClause} ${orderByClause} LIMIT ? OFFSET ?`,
         [...params, limit, offset]
       );
     } else {
-      leads = queryAll(`SELECT * FROM leads ${whereClause} ${orderByClause}`, params);
+      leads = await queryAll(`SELECT * FROM leads ${whereClause} ${orderByClause}`, params);
     }
 
-    const serviceRows = queryAll(
+    const serviceRows = await queryAll(
       "SELECT DISTINCT service FROM leads WHERE service IS NOT NULL AND TRIM(service) != '' ORDER BY service ASC"
     );
 
@@ -102,9 +105,9 @@ function getAllLeads(req, res, next) {
   }
 }
 
-function getLeadById(req, res, next) {
+async function getLeadById(req, res, next) {
   try {
-    const lead = queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
+    const lead = await queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
     if (!lead) {
       return res.status(404).json({
         error: 'Not Found',
@@ -118,20 +121,22 @@ function getLeadById(req, res, next) {
   }
 }
 
-function createLead(req, res, next) {
+async function createLead(req, res, next) {
   try {
     const { full_name, email, phone, company, service, subject, message, status } =
       req.validatedLead;
     const now = new Date().toISOString();
 
-    const result = execute(
+    const result = await execute(
       `INSERT INTO leads (
         full_name, email, phone, company, service, subject, message, status, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [full_name, email, phone, company, service, subject, message, status, now, now]
     );
 
-    const createdLead = queryOne('SELECT * FROM leads WHERE id = ?', [result.lastInsertRowid]);
+    const createdLead = await queryOne('SELECT * FROM leads WHERE id = ?', [
+      result.lastInsertRowid,
+    ]);
 
     return res.status(201).json({
       message: 'Lead created successfully.',
@@ -142,9 +147,9 @@ function createLead(req, res, next) {
   }
 }
 
-function updateLead(req, res, next) {
+async function updateLead(req, res, next) {
   try {
-    const existing = queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
+    const existing = await queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
     if (!existing) {
       return res.status(404).json({
         error: 'Not Found',
@@ -156,7 +161,7 @@ function updateLead(req, res, next) {
       req.validatedLead;
     const now = new Date().toISOString();
 
-    execute(
+    await execute(
       `UPDATE leads
        SET full_name = ?,
            email = ?,
@@ -171,7 +176,7 @@ function updateLead(req, res, next) {
       [full_name, email, phone, company, service, subject, message, status, now, req.leadId]
     );
 
-    const updatedLead = queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
+    const updatedLead = await queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
 
     return res.status(200).json({
       message: 'Lead updated successfully.',
@@ -182,9 +187,9 @@ function updateLead(req, res, next) {
   }
 }
 
-function updateLeadStatus(req, res, next) {
+async function updateLeadStatus(req, res, next) {
   try {
-    const existing = queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
+    const existing = await queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
     if (!existing) {
       return res.status(404).json({
         error: 'Not Found',
@@ -193,13 +198,13 @@ function updateLeadStatus(req, res, next) {
     }
 
     const now = new Date().toISOString();
-    execute('UPDATE leads SET status = ?, updated_at = ? WHERE id = ?', [
+    await execute('UPDATE leads SET status = ?, updated_at = ? WHERE id = ?', [
       req.validatedStatus,
       now,
       req.leadId,
     ]);
 
-    const updatedLead = queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
+    const updatedLead = await queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
 
     return res.status(200).json({
       message: 'Lead status updated successfully.',
@@ -210,9 +215,9 @@ function updateLeadStatus(req, res, next) {
   }
 }
 
-function deleteLead(req, res, next) {
+async function deleteLead(req, res, next) {
   try {
-    const existing = queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
+    const existing = await queryOne('SELECT * FROM leads WHERE id = ?', [req.leadId]);
     if (!existing) {
       return res.status(404).json({
         error: 'Not Found',
@@ -220,7 +225,7 @@ function deleteLead(req, res, next) {
       });
     }
 
-    execute('DELETE FROM leads WHERE id = ?', [req.leadId]);
+    await execute('DELETE FROM leads WHERE id = ?', [req.leadId]);
 
     return res.status(200).json({
       message: 'Lead deleted successfully.',
@@ -231,26 +236,26 @@ function deleteLead(req, res, next) {
   }
 }
 
-function getStats(req, res, next) {
+async function getStats(req, res, next) {
   try {
-    const summary = queryOne(`
+    const summary = await queryOne(`
       SELECT
         COUNT(*) AS totalLeads,
-        SUM(CASE WHEN status = 'New' THEN 1 ELSE 0 END) AS newLeads,
-        SUM(CASE WHEN status = 'Contacted' THEN 1 ELSE 0 END) AS contactedLeads,
-        SUM(CASE WHEN status = 'In Progress' THEN 1 ELSE 0 END) AS inProgressLeads,
-        SUM(CASE WHEN status = 'Converted' THEN 1 ELSE 0 END) AS convertedLeads,
-        SUM(CASE WHEN status = 'Rejected' THEN 1 ELSE 0 END) AS rejectedLeads
+        COALESCE(SUM(CASE WHEN status = 'New' THEN 1 ELSE 0 END), 0) AS newLeads,
+        COALESCE(SUM(CASE WHEN status = 'Contacted' THEN 1 ELSE 0 END), 0) AS contactedLeads,
+        COALESCE(SUM(CASE WHEN status = 'In Progress' THEN 1 ELSE 0 END), 0) AS inProgressLeads,
+        COALESCE(SUM(CASE WHEN status = 'Converted' THEN 1 ELSE 0 END), 0) AS convertedLeads,
+        COALESCE(SUM(CASE WHEN status = 'Rejected' THEN 1 ELSE 0 END), 0) AS rejectedLeads
       FROM leads
     `);
 
     const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-    const recentRow = queryOne(
+    const recentRow = await queryOne(
       'SELECT COUNT(*) AS recentCount FROM leads WHERE datetime(created_at) >= datetime(?)',
       [sevenDaysAgo]
     );
 
-    const byService = queryAll(`
+    const byService = await queryAll(`
       SELECT
         CASE WHEN TRIM(COALESCE(service, '')) = '' THEN 'General Inquiry' ELSE service END AS service,
         COUNT(*) AS count
@@ -259,12 +264,12 @@ function getStats(req, res, next) {
       ORDER BY count DESC
     `);
 
-    const totalLeads = summary?.totalLeads || 0;
-    const newLeads = summary?.newLeads || 0;
-    const contactedLeads = summary?.contactedLeads || 0;
-    const inProgressLeads = summary?.inProgressLeads || 0;
-    const convertedLeads = summary?.convertedLeads || 0;
-    const rejectedLeads = summary?.rejectedLeads || 0;
+    const totalLeads = Number(summary?.totalLeads || 0);
+    const newLeads = Number(summary?.newLeads || 0);
+    const contactedLeads = Number(summary?.contactedLeads || 0);
+    const inProgressLeads = Number(summary?.inProgressLeads || 0);
+    const convertedLeads = Number(summary?.convertedLeads || 0);
+    const rejectedLeads = Number(summary?.rejectedLeads || 0);
     const conversionRate =
       totalLeads > 0 ? Number(((convertedLeads / totalLeads) * 100).toFixed(1)) : 0;
 
@@ -277,7 +282,7 @@ function getStats(req, res, next) {
         convertedLeads,
         rejectedLeads,
         conversionRate,
-        recentLeadsCount: recentRow?.recentCount || 0,
+        recentLeadsCount: Number(recentRow?.recentCount || 0),
         byService,
       },
     });

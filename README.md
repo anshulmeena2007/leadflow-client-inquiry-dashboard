@@ -51,7 +51,7 @@ Designed with a clean, Linear/HubSpot-inspired interface, persistent relational 
 
 ### Backend
 - **Node.js** & **Express.js**
-- **SQLite** (via `sql.js` WebAssembly engine persisted to disk, requiring zero native C++ build tools)
+- **SQLite / libSQL** (`@libsql/client` for persistent cloud Turso SQLite in production, with `sql.js` local SQLite fallback for offline development)
 - **CORS** & **dotenv**
 
 ---
@@ -160,7 +160,9 @@ The Next.js dashboard starts on `http://localhost:3000`.
 | `PORT` | Port the Express server listens on | `5000` |
 | `NODE_ENV` | Runtime environment (`development` or `production`) | `development` |
 | `FRONTEND_URL` | Allowed CORS origin(s), comma-separated for multiple domains | `http://localhost:3000` |
-| `DB_PATH` | Path to the SQLite database file | `./database/leads.db` |
+| `TURSO_DATABASE_URL` | Turso libSQL connection URL (optional locally; recommended for Render Free persistence) | `libsql://leadflow-db-org.turso.io` |
+| `TURSO_AUTH_TOKEN` | Turso database authentication token | *(secret token)* |
+| `DB_PATH` | Local SQLite file path when `TURSO_DATABASE_URL` is unset | `./database/leads.db` |
 
 ### Frontend (`frontend/.env.local`)
 
@@ -224,18 +226,20 @@ SQLite database with a `leads` table and `app_meta` initialization tracker:
 
 ## Deployment Guide
 
-### Backend Deployment (Render)
+### Backend Deployment (Render Free + Turso Free SQLite)
 
-1. Push this repository to GitHub.
-2. In Render, create a **New Web Service** (or use **Blueprint** with `render.yaml`).
-3. Configure:
+1. Create a free **Turso** database (e.g., `leadflow-db`) and generate a database auth token.
+2. Push this repository to GitHub.
+3. In Render, create a **New Web Service** (Free tier) connected to your GitHub repository:
    - **Root Directory**: `backend`
    - **Build Command**: `npm install`
    - **Start Command**: `npm start`
-   - **Persistent Disk** (recommended for SQLite persistence across redeploys): Mount path `/var/data` (1 GB) and set `DB_PATH=/var/data/leads.db`.
+   - **Health Check Path**: `/api/health`
    - **Environment Variables**:
      - `NODE_ENV=production`
-     - `DB_PATH=/var/data/leads.db`
+     - `PORT=5000`
+     - `TURSO_DATABASE_URL=libsql://<your-db>.turso.io`
+     - `TURSO_AUTH_TOKEN=<your-turso-token>`
      - `FRONTEND_URL=https://your-vercel-app.vercel.app`
 4. Deploy and copy your live Render backend URL (e.g., `https://leadflow-backend-api.onrender.com`).
 
